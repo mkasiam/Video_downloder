@@ -9,6 +9,7 @@ from tkinter import ttk, filedialog, messagebox, scrolledtext
 import threading
 import os
 import sys
+import shutil
 from pathlib import Path
 import json
 import webbrowser
@@ -284,6 +285,14 @@ class VideoDownloader:
                                    values=["best", "1080p", "720p", "480p", "360p", "240p", "worst"], 
                                    state="readonly", width=15)
         quality_combo.pack(anchor=tk.W, pady=(5, 10))
+
+        quality_hint_frame = ttk.Frame(middle_options)
+        quality_hint_frame.pack(anchor=tk.W, fill=tk.X, pady=(0, 10))
+        ttk.Button(quality_hint_frame, text="Check Qualities",
+              command=self.fetch_available_qualities).pack(anchor=tk.W)
+        self.available_qualities_var = tk.StringVar(value="Available: not checked")
+        ttk.Label(quality_hint_frame, textvariable=self.available_qualities_var,
+             foreground="#555").pack(anchor=tk.W, pady=(4, 0))
         
         ttk.Label(middle_options, text="Format:", style="Heading.TLabel").pack(anchor=tk.W)
         self.format_var = tk.StringVar(value="video")
@@ -495,6 +504,8 @@ class VideoDownloader:
         if not url:
             messagebox.showerror("Error", "Please enter a video URL")
             return
+
+        self.fetch_available_qualities()
         
         def get_info():
             try:
@@ -522,6 +533,38 @@ Description: {info.get('description', 'N/A')[:200]}...
                 self.log(f"✗ {error_msg}")
         
         threading.Thread(target=get_info, daemon=True).start()
+
+    def fetch_available_qualities(self) -> None:
+        """Fetch and display exact available video qualities for the current URL."""
+        url = self.url_var.get().strip()
+        if not url:
+            self.available_qualities_var.set("Available: enter URL first")
+            return
+
+        self.available_qualities_var.set("Available: checking...")
+
+        def worker() -> None:
+            try:
+                probe_opts = {
+                    'quiet': True,
+                    'skip_download': True,
+                }
+                with yt_dlp.YoutubeDL(probe_opts) as probe_ydl:
+                    info = probe_ydl.extract_info(url, download=False)
+
+                qualities = self._extract_available_qualities(info)
+                if qualities:
+                    text = f"Available: {', '.join(qualities)}"
+                else:
+                    text = "Available: unknown"
+
+                self.root.after(0, lambda: self.available_qualities_var.set(text))
+                self.log(f"📺 Available qualities: {', '.join(qualities) if qualities else 'unknown'}")
+            except Exception as e:
+                self.root.after(0, lambda: self.available_qualities_var.set("Available: check failed"))
+                self.log(f"⚠️ Could not fetch qualities: {str(e)}")
+
+        threading.Thread(target=worker, daemon=True).start()
     
     def browse_directory(self) -> None:
         """Browse for download directory"""
@@ -690,18 +733,19 @@ Description: {info.get('description', 'N/A')[:200]}...
             ydl_opts = {
                 'outtmpl': os.path.join(self.download_dir, '%(title)s.%(ext)s'),
                 'progress_hooks': [self.progress_hook],
+                'ignoreconfig': True,
+                'overwrites': True,
+                'remote_components': ['ejs:github'],
             }
-            
-            # Set format based on quality and type
-            if format_type == "audio":
-                ydl_opts['format'] = 'bestaudio/best'
-                ydl_opts['postprocessors'] = [{
-                    'key': 'FFmpegExtractAudio',
-                    'preferredcodec': 'mp3',
-                    'preferredquality': '192',
-                }]
+
+            node_path = shutil.which("node")
+            if node_path:
+                ydl_opts['js_runtimes'] = {
+                    'node': {'path': node_path}
+                }
+                self.log(f"🧩 JS runtime configured: node ({node_path})")
             else:
-                ydl_opts['format'] = self._get_format_selector(quality)
+                self.log("⚠️ Node.js not found in PATH. Some YouTube formats may be unavailable.")
             
             # Additional options
             if subtitles:
@@ -718,17 +762,91 @@ Description: {info.get('description', 'N/A')[:200]}...
             if platform != "auto":
                 # Note: yt-dlp handles platform detection automatically
                 pass
+
+            # Probe metadata first so we can enforce exact quality selection.
+            probe_opts = {
+                'quiet': True,
+                'noplaylist': not playlist,
+                'skip_download': True,
+                'ignoreconfig': True,
+                'remote_components': ['ejs:github'],
+            }
+            if node_path:
+                probe_opts['js_runtimes'] = {
+                    'node': {'path': node_path}
+                }
+            with yt_dlp.YoutubeDL(probe_opts) as probe_ydl:
+                info = probe_ydl.extract_info(url, download=False)
+
+            # Set format based on quality and type
+            if format_type == "audio":
+                ydl_opts['format'] = 'bestaudio/best'
+                ydl_opts['postprocessors'] = [{
+                    'key': 'FFmpegExtractAudio',
+                    'preferredcodec': 'mp3',
+                    'preferredquality': '192',
+                }]
+            else:
+                ffmpeg_path = shutil.which("ffmpeg")
+                if not ffmpeg_path:
+                    raise ValueError(
+                        "ffmpeg is required for exact video quality downloads but was not found in PATH."
+                    )
+
+                ydl_opts['format'] = self._get_format_selector(quality, info)
+                ydl_opts['prefer_ffmpeg'] = True
+                ydl_opts['ffmpeg_location'] = ffmpeg_path
+                ydl_opts['merge_output_format'] = 'mp4'
+                self.log(f"🎯 Enforcing exact quality: {quality}")
+                self.log(f"🛠️ Using ffmpeg: {ffmpeg_path}")
+
+                target_height = self._quality_to_height(quality)
+                if target_height is not None:
+                    # Validate yt-dlp's resolved selection before actual download.
+                    verify_opts = dict(ydl_opts)
+                    verify_opts['quiet'] = True
+                    verify_opts['skip_download'] = True
+                    verify_opts.pop('progress_hooks', None)
+                    with yt_dlp.YoutubeDL(verify_opts) as verify_ydl:
+                        resolved_info = verify_ydl.extract_info(url, download=False)
+
+                    selected_heights = self._extract_selected_heights(resolved_info)
+                    self.log(f"🔎 Resolved format: {self._describe_selected_formats(resolved_info)}")
+                    if target_height not in selected_heights:
+                        raise ValueError(
+                            f"Selected quality {quality} is not available for this video. "
+                            f"Detected selected heights: {sorted(selected_heights) if selected_heights else 'unknown'}"
+                        )
             
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                # Get video info first
-                info = ydl.extract_info(url, download=False)
                 title = info.get('title', 'Unknown')
                 
                 self.log(f"📝 Title: {title}")
                 self.log(f"⏱️ Duration: {self._format_duration(info.get('duration', 0))}")
                 
                 # Download the video
-                ydl.download([url])
+                downloaded_info = ydl.extract_info(url, download=True)
+
+                target_height = self._quality_to_height(quality) if format_type == "video" else None
+                if target_height is not None:
+                    downloaded_heights = self._extract_selected_heights(downloaded_info)
+                    self.log(f"📦 Downloaded format: {self._describe_selected_formats(downloaded_info)}")
+                    if target_height not in downloaded_heights:
+                        raise ValueError(
+                            f"Downloaded video does not match requested quality {quality}. "
+                            f"Actual heights: {sorted(downloaded_heights) if downloaded_heights else 'unknown'}"
+                        )
+
+                    saved_file = self._find_downloaded_file_path(downloaded_info)
+                    if saved_file:
+                        actual_file_height = self._probe_video_height(saved_file)
+                        self.log(f"📐 Saved file resolution check: {saved_file} -> {actual_file_height or 'unknown'}p")
+                        if actual_file_height is not None and actual_file_height != target_height:
+                            raise ValueError(
+                                f"Saved file resolution mismatch. Requested {quality}, got {actual_file_height}p."
+                            )
+                    else:
+                        self.log("⚠️ Could not locate saved file for ffprobe validation")
                 
                 # Add to history
                 self.history.add_download(url, title, "Completed", self.download_dir)
@@ -742,18 +860,149 @@ Description: {info.get('description', 'N/A')[:200]}...
             self.history.add_download(url, "Unknown", "Failed", "")
             return False
     
-    def _get_format_selector(self, quality: str) -> str:
-        """Get format selector based on quality"""
-        quality_map = {
-            "best": "best[height<=1080]",
-            "1080p": "best[height<=1080]",
-            "720p": "best[height<=720]",
-            "480p": "best[height<=480]",
-            "360p": "best[height<=360]",
-            "240p": "best[height<=240]",
-            "worst": "worst"
+    def _get_format_selector(self, quality: str, info: Dict[str, Any]) -> str:
+        """Get yt-dlp format selector and enforce exact quality when requested."""
+        if quality == "best":
+            return "bestvideo+bestaudio/best"
+        if quality == "worst":
+            return "worstvideo+worstaudio/worst"
+
+        if not quality.endswith("p"):
+            return "bestvideo+bestaudio/best"
+
+        try:
+            target_height = int(quality[:-1])
+        except ValueError:
+            return "bestvideo+bestaudio/best"
+
+        formats = info.get("formats", []) if isinstance(info, dict) else []
+        has_exact_height = any(
+            isinstance(fmt, dict)
+            and fmt.get("height") == target_height
+            and fmt.get("vcodec") not in (None, "none")
+            for fmt in formats
+        )
+
+        if not has_exact_height:
+            raise ValueError(
+                f"Selected quality {quality} is not available for this video. "
+                "Please choose another quality."
+            )
+
+        # Exact-height only selector. No lower/higher quality fallback.
+        return (
+            f"bestvideo[height={target_height}]+bestaudio/"
+            f"best[height={target_height}][vcodec!=none][acodec!=none]"
+        )
+
+    def _quality_to_height(self, quality: str) -> Optional[int]:
+        """Convert quality string like '720p' to integer height."""
+        if not quality or not quality.endswith("p"):
+            return None
+        try:
+            return int(quality[:-1])
+        except ValueError:
+            return None
+
+    def _extract_available_qualities(self, info: Dict[str, Any]) -> List[str]:
+        """Extract unique, sorted quality labels from yt-dlp formats."""
+        formats = info.get("formats", []) if isinstance(info, dict) else []
+        heights = {
+            fmt.get("height") for fmt in formats
+            if isinstance(fmt, dict)
+            and fmt.get("height")
+            and fmt.get("vcodec") not in (None, "none")
         }
-        return quality_map.get(quality, "best")
+        return [f"{h}p" for h in sorted(heights, reverse=True)]
+
+    def _extract_selected_heights(self, info: Dict[str, Any]) -> set:
+        """Get heights from resolved selected format(s)."""
+        heights = set()
+        if not isinstance(info, dict):
+            return heights
+
+        selected_list = info.get("requested_formats") or []
+        if not selected_list and info.get("height"):
+            selected_list = [info]
+
+        for fmt in selected_list:
+            if isinstance(fmt, dict):
+                h = fmt.get("height")
+                if isinstance(h, int):
+                    heights.add(h)
+        return heights
+
+    def _describe_selected_formats(self, info: Dict[str, Any]) -> str:
+        """Build a short debug description of selected format id/height/ext."""
+        if not isinstance(info, dict):
+            return "unknown"
+
+        selected_list = info.get("requested_formats") or []
+        if not selected_list:
+            selected_list = [info]
+
+        parts = []
+        for fmt in selected_list:
+            if not isinstance(fmt, dict):
+                continue
+            fid = fmt.get("format_id", "?")
+            height = fmt.get("height", "?")
+            ext = fmt.get("ext", "?")
+            vcodec = fmt.get("vcodec", "?")
+            acodec = fmt.get("acodec", "?")
+            parts.append(f"id={fid}, height={height}, ext={ext}, v={vcodec}, a={acodec}")
+
+        return " | ".join(parts) if parts else "unknown"
+
+    def _find_downloaded_file_path(self, info: Dict[str, Any]) -> Optional[str]:
+        """Locate the final downloaded file path from yt-dlp result metadata."""
+        if not isinstance(info, dict):
+            return None
+
+        candidates: List[str] = []
+
+        filepath = info.get("filepath")
+        if isinstance(filepath, str):
+            candidates.append(filepath)
+
+        filename = info.get("_filename")
+        if isinstance(filename, str):
+            candidates.append(filename)
+
+        requested_downloads = info.get("requested_downloads") or []
+        for item in requested_downloads:
+            if isinstance(item, dict):
+                item_path = item.get("filepath")
+                if isinstance(item_path, str):
+                    candidates.append(item_path)
+
+        for path in candidates:
+            if os.path.isfile(path):
+                return path
+        return None
+
+    def _probe_video_height(self, file_path: str) -> Optional[int]:
+        """Use ffprobe to read the saved file's first video-stream height."""
+        ffprobe_path = shutil.which("ffprobe")
+        if not ffprobe_path:
+            return None
+
+        cmd = [
+            ffprobe_path,
+            "-v", "error",
+            "-select_streams", "v:0",
+            "-show_entries", "stream=height",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            file_path,
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode != 0:
+            return None
+
+        out = result.stdout.strip()
+        if out.isdigit():
+            return int(out)
+        return None
     
     def _format_duration(self, seconds: int) -> str:
         """Format duration in seconds to human readable format"""
